@@ -12,9 +12,10 @@ import { lessonText } from './lesson-text.ts';
 import { isOpenAiReasoningModel } from '../ai-providers.ts';
 import { calculateNextRun, isSupportedCron, readCronExpression, readCronTimeZone } from '../cron/next-run.ts';
 import { loadHomeCached } from '../locale/load-home.ts';
-import { cadenceRefusal } from './cadence.ts';
-import { hideSkills, selfHealCandidates } from '../skills/skill-visibility.ts';
+import { cadenceRefusal, isRecurringObjective } from './cadence.ts';
+import { hideSkills, NOT_A_SKILL_FAULT, selfHealCandidates } from '../skills/skill-visibility.ts';
 import { isReadCall } from '../skills/read-surface.ts';
+import { agentSkillScope, judgeAgentSkillHandler } from '../skills/agent-made-skills.ts';
 
 /**
  * How the loop called a built-in that runs skills on its behalf. With
@@ -106,7 +107,33 @@ export async function handleMemoryWrite(supabase: any, args: { key: string; valu
   return { status: 'saved', key, has_embedding: !!embedding };
 }
 
+// What a memory search answers (2026-11-26). It answered ten rows with their
+// values whole; on liteit a stored blog draft made one answer 24 800
+// characters, resent on every later step (www 11 400). A search now answers a
+// long value as its beginning and `cut: true`; one memory by its exact key is
+// whole — the beginning says what it is, the key fetches the rest.
+export const MEMORY_VALUE_PREVIEW_CHARS = 600;
+
+type MemoryHit = { key: string; value: unknown; category?: string; [k: string]: unknown };
+
+export function leanMemoryHits<T extends MemoryHit>(hits: readonly T[]): Array<T & { cut?: true }> {
+  return hits.map((h) => {
+    const raw = typeof h.value === 'string' ? h.value : JSON.stringify(h.value ?? null);
+    if (raw.length <= MEMORY_VALUE_PREVIEW_CHARS) return h;
+    return { ...h, value: raw.slice(0, MEMORY_VALUE_PREVIEW_CHARS) + '…', cut: true as const };
+  });
+}
+
+const MEMORY_CUT_NOTE = 'Long values are cut to their beginning (cut: true). Read one whole with memory_read({ key: "<the exact key>" }).';
+
 export async function handleMemoryRead(supabase: any, args: { key?: string; category?: string; semantic_query?: string }) {
+  // One memory by its exact key is answered whole.
+  if (args.key && !args.semantic_query) {
+    const { data: exact, error: exactErr } = await supabase
+      .from('agent_memory').select('key, value, category, updated_at').eq('key', args.key).maybeSingle();
+    if (!exactErr && exact) return { memories: [exact], search_type: 'exact' };
+  }
+
   const searchText = args.semantic_query || args.key || '';
   
   if (searchText) {
@@ -121,13 +148,11 @@ export async function handleMemoryRead(supabase: any, args: { key?: string; cate
     });
 
     if (!error && hybridResults?.length) {
-      return {
-        memories: hybridResults.map((r: any) => ({
-          key: r.key, value: r.value, category: r.category, 
-          similarity: r.similarity, search_type: r.search_type,
-        })),
-        search_type: 'hybrid',
-      };
+      const memories = leanMemoryHits(hybridResults.map((r: any) => ({
+        key: r.key, value: r.value, category: r.category,
+        similarity: r.similarity, search_type: r.search_type,
+      })));
+      return { memories, search_type: 'hybrid', ...(memories.some((m) => m.cut) ? { note: MEMORY_CUT_NOTE } : {}) };
     }
 
     if (embedding) {
@@ -139,12 +164,10 @@ export async function handleMemoryRead(supabase: any, args: { key?: string; cate
       });
 
       if (semanticResults?.length) {
-        return {
-          memories: semanticResults.map((r: any) => ({
-            key: r.key, value: r.value, category: r.category, similarity: r.similarity,
-          })),
-          search_type: 'semantic',
-        };
+        const memories = leanMemoryHits(semanticResults.map((r: any) => ({
+          key: r.key, value: r.value, category: r.category, similarity: r.similarity,
+        })));
+        return { memories, search_type: 'semantic', ...(memories.some((m) => m.cut) ? { note: MEMORY_CUT_NOTE } : {}) };
       }
     }
   }
@@ -153,7 +176,8 @@ export async function handleMemoryRead(supabase: any, args: { key?: string; cate
   if (args.key) q = q.ilike('key', `%${args.key}%`);
   if (args.category) q = q.eq('category', args.category);
   const { data } = await q.order('updated_at', { ascending: false }).limit(10);
-  return { memories: data || [], search_type: 'keyword' };
+  const memories = leanMemoryHits((data || []) as MemoryHit[]);
+  return { memories, search_type: 'keyword', ...(memories.some((m) => m.cut) ? { note: MEMORY_CUT_NOTE } : {}) };
 }
 
 export async function handleMemoryDelete(supabase: any, args: { key: string }) {
@@ -278,13 +302,16 @@ export async function handleObjectiveComplete(supabase: any, args: { objective_i
     .from('agent_objectives').select('constraints').eq('id', args.objective_id).single();
   // Unread is not standing: the evidence gate below still decides.
   if (ownErr) console.warn(`[objective_complete] constraints read failed for ${args.objective_id}: ${ownErr.message}`);
-  if ((own?.constraints as { standing?: unknown } | null)?.standing === true) {
+  // A cadence is a rhythm too (isRecurringObjective): "one post a week" has a
+  // next week. www, 2026-12-02: both weekly blog objectives completed after the
+  // week's post, and the blog stopped.
+  if (isRecurringObjective(own?.constraints)) {
     return {
       status: 'refused',
       code: 'STANDING_OBJECTIVE',
       retryable: false,
       objective_id: args.objective_id,
-      hint: 'This is a standing objective — it is worked every cycle and never completed. Record this cycle with objective_update_progress instead.',
+      hint: 'This objective recurs (it is standing, or it has a cadence — so many per day or week): it is worked every period and never completed. This period\'s delivery is recorded by the cadence itself; note it with objective_update_progress.',
     };
   }
 
@@ -1117,17 +1144,37 @@ export async function runSelfHealing(supabase: any): Promise<string> {
 
 // ─── Skill CRUD ───────────────────────────────────────────────────────────────
 
+/** The handlers platform (non-agent) skills carry that equal `handler` — empty when none does. */
+type HandlerLookup = {
+  from: (table: 'agent_skills') => {
+    select: (cols: string) => { eq: (col: string, v: string) => { limit: (n: number) => PromiseLike<{ data: unknown; error: { message: string } | null }> } };
+  };
+};
+async function platformHandlersMatching(supabase: HandlerLookup, handler: unknown): Promise<Set<string>> {
+  if (typeof handler !== 'string' || !handler) return new Set();
+  const { data, error } = await supabase.from('agent_skills').select('handler, origin').eq('handler', handler).limit(20);
+  // A failed lookup proves nothing: no platform handler, so the rule refuses.
+  if (error) { console.warn('[skill_create] platform handler lookup failed:', error.message); return new Set(); }
+  return new Set(((data || []) as Array<{ handler: string; origin: string | null }>)
+    .filter((r) => r.origin !== 'agent').map((r) => r.handler));
+}
+
 export async function handleSkillCreate(supabase: any, args: any) {
   const { data: existing } = await supabase
     .from('agent_skills').select('id').eq('name', args.name).maybeSingle();
   if (existing) return { status: 'error', error: `Skill "${args.name}" already exists` };
+
+  // A skill the agent writes may use a prompt or a handler the platform already
+  // uses, and only a prompt leaves the inside (agent-made-skills.ts).
+  const verdict = judgeAgentSkillHandler(args.handler, await platformHandlersMatching(supabase, args.handler));
+  if (!verdict.ok) return { status: 'refused', code: verdict.code, retryable: false, hint: verdict.hint };
 
   const { data, error } = await supabase.from('agent_skills').insert({
     name: args.name,
     description: args.description,
     handler: args.handler,
     category: args.category || 'automation',
-    scope: args.scope || 'internal',
+    scope: agentSkillScope(args.handler, args.scope),
     trust_level: args.trust_level || 'approve',
     enabled: true,
     tool_definition: args.tool_definition,
@@ -1145,6 +1192,31 @@ export async function handleSkillUpdate(supabase: any, args: { skill_name: strin
     if (safeFields.includes(k)) filtered[k] = v;
   }
   if (Object.keys(filtered).length === 0) return { status: 'error', error: 'No valid fields to update' };
+
+  // The handler and the reach of a skill: a platform skill's handler is the
+  // platform's; an agent-made skill keeps to a prompt or a platform handler,
+  // and only a prompt leaves the inside (agent-made-skills.ts).
+  if ('handler' in filtered || 'scope' in filtered) {
+    const { data: target, error: targetErr } = await supabase
+      .from('agent_skills').select('handler, origin, scope').eq('name', args.skill_name).maybeSingle();
+    if (targetErr) return { status: 'error', error: targetErr.message };
+    if (!target) return { status: 'error', error: `Skill "${args.skill_name}" not found`, found: false };
+    if ('handler' in filtered && filtered.handler !== target.handler) {
+      if (target.origin !== 'agent') {
+        return { status: 'refused', code: 'HANDLER_NOT_ALLOWED', retryable: false, hint: `"${args.skill_name}" is a platform skill; its handler is not changed from a conversation. Write a skill of your own with skill_create.` };
+      }
+      const verdict = judgeAgentSkillHandler(filtered.handler, await platformHandlersMatching(supabase, filtered.handler));
+      if (!verdict.ok) return { status: 'refused', code: verdict.code, retryable: false, hint: verdict.hint };
+    }
+    if (target.origin === 'agent') {
+      const handler = 'handler' in filtered ? filtered.handler : target.handler;
+      const scope = agentSkillScope(handler, 'scope' in filtered ? filtered.scope : target.scope);
+      if ('scope' in filtered && scope !== filtered.scope) {
+        return { status: 'refused', code: 'HANDLER_NOT_ALLOWED', retryable: false, hint: 'A skill you wrote reaches the visitor chat or the gateway only as a prompt (`ai-task:`); this one stays internal.' };
+      }
+      if (scope !== target.scope) filtered.scope = scope;
+    }
+  }
   filtered.updated_at = new Date().toISOString();
 
   const { data, error } = await supabase
@@ -1394,26 +1466,34 @@ export async function handleAutomationDelete(supabase: any, args: { automation_i
 
 // ─── Reflection ───────────────────────────────────────────────────────────────
 
-export async function handleReflect(supabase: any, args: { focus?: string }) {
+/** How many automations / objectives a reflection lists by name (the rest are counted). */
+export const REFLECT_LIST_LIMIT = 15;
+
+export async function handleReflect(supabase: any, args: { focus?: string; full?: boolean }) {
   const since = new Date();
   since.setDate(since.getDate() - 7);
 
   const { data: recentActivity } = await supabase
     .from('agent_activity')
-    .select('skill_name, status, duration_ms, error_message, created_at')
+    .select('skill_name, status, duration_ms, error_message, created_at, code:output->>code')
     .gte('created_at', since.toISOString())
     .order('created_at', { ascending: false })
     .limit(100);
 
   const activities = recentActivity || [];
+  // A miss, a refusal or a caller's mistake is not the skill failing
+  // (NOT_A_SKILL_FAULT — the rule self-healing reads). Nordbrygg: a miscopied
+  // task id answered NOT_FOUND, and every reflection wrote "comment_on_task
+  // fails frequently" into memory for two months, which the next heartbeat
+  // read back and re-sent.
   const skillStats: Record<string, { count: number; errors: number; avg_ms: number; last_error?: string }> = {};
   for (const a of activities) {
     const name = a.skill_name || 'unknown';
     if (!skillStats[name]) skillStats[name] = { count: 0, errors: 0, avg_ms: 0 };
     skillStats[name].count++;
-    if (a.status === 'failed') {
+    if (a.status === 'failed' && !(a.code && NOT_A_SKILL_FAULT.has(a.code))) {
       skillStats[name].errors++;
-      skillStats[name].last_error = a.error_message;
+      skillStats[name].last_error = a.error_message ? String(a.error_message).slice(0, 200) : a.error_message;
     }
     if (a.duration_ms) {
       skillStats[name].avg_ms = Math.round(
@@ -1452,19 +1532,42 @@ export async function handleReflect(supabase: any, args: { focus?: string }) {
     }, { onConflict: 'key' });
   }
 
+  // A reflection is read by the model at the end of a heartbeat, so it is
+  // never folded: it answered every registered skill (~650 rows, ~80 000
+  // characters, ~20 000 tokens) and every automation and objective whole —
+  // a third of the run's budget, on the step that writes the summary
+  // (prompt_sizes on www and nordbrygg, 2026-11-25). It answers counts, the
+  // skills it judged, and the first REFLECT_LIST_LIMIT automations and
+  // objectives in one line each; `full: true` is the way to the whole lists.
+  type SkillRow = { enabled?: boolean };
+  type AutomationRow = { name?: string; enabled?: boolean; skill_name?: string; run_count?: number };
+  type ObjectiveRow = { goal?: string; status?: string };
+  const enabledSkills = ((allSkills || []) as SkillRow[]).filter((s) => s.enabled);
+  const compactAutomations = ((automations || []) as AutomationRow[]).map((a) => ({
+    name: a.name, enabled: a.enabled, skill: a.skill_name, runs: a.run_count,
+  }));
+  const compactObjectives = ((objectives || []) as ObjectiveRow[]).map((o) => ({
+    goal: String(o.goal ?? '').slice(0, 140), status: o.status,
+  }));
+  const lean = !args.full;
   return {
     period: '7 days',
     total_actions: activities.length,
     skill_usage: skillStats,
     registered_skills: allSkills?.length || 0,
+    enabled_skills: enabledSkills.length,
+    unused_enabled_skills: unusedSkills.length,
     active_automations: automations?.filter((a: any) => a.enabled).length || 0,
     total_automations: automations?.length || 0,
     active_objectives: objectives?.filter((o: any) => o.status === 'active').length || 0,
-    skills: allSkills || [],
-    automations: automations || [],
-    objectives: objectives || [],
+    automations: lean ? compactAutomations.slice(0, REFLECT_LIST_LIMIT) : automations || [],
+    objectives: lean ? compactObjectives.slice(0, REFLECT_LIST_LIMIT) : objectives || [],
+    ...(lean ? {} : { skills: allSkills || [] }),
     suggestions,
     auto_persisted_learnings: learnings.length,
+    ...(lean && ((automations?.length || 0) > REFLECT_LIST_LIMIT || (objectives?.length || 0) > REFLECT_LIST_LIMIT || (allSkills?.length || 0) > 0)
+      ? { note: `Counts and the first ${REFLECT_LIST_LIMIT} automations and objectives; the registered skills are counted, not listed. reflect({ full: true }) answers every list whole.` }
+      : {}),
   };
 }
 
@@ -1779,7 +1882,7 @@ export async function handleEvaluateOutcomes(supabase: any, args: {
 
   const correlationContext = {
     total_page_views_7d: viewsResult.data?.length || 0,
-    top_pages: Object.entries(pageViewCounts).sort((a, b) => b[1] - a[1]).slice(0, 10),
+    top_pages: Object.entries(pageViewCounts).sort((a, b) => b[1] - a[1]).slice(0, 5),
     new_leads_7d: leadsResult.data?.length || 0,
     new_subscribers_7d: subscriberResult.count || 0,
     lead_sources: [...new Set((leadsResult.data || []).map((l: any) => l.source))],
@@ -1829,13 +1932,27 @@ export async function handleEvaluateOutcomes(supabase: any, args: {
     .order('created_at', { ascending: false })
     .limit(10);
 
-  const recentLearnings = (learnings || []).map((l: any) => ({
-    skill: l.value?.skill,
-    outcome: l.value?.outcome,
-    lesson: l.value?.lesson,
-    data: l.value?.data,
-    date: l.created_at?.slice(0, 10),
-  }));
+  // What the model is asked to judge is these activities (2026-11-25). The
+  // answer carried the scorecard of every skill scored lately (23–32 on the
+  // fleet) and ten learnings with the model's own outcome_data inside — about
+  // 12 600 characters at the heartbeat's first step, resent on every step
+  // until folded. The scorecard and the learnings now speak of the skills
+  // being judged, plus any skill flagged as underperforming; a learning is
+  // its lesson, not the data it was written from.
+  const judged = new Set(enrichedActivities.map((a: { skill_name: string }) => a.skill_name));
+  const relevantScorecard = Object.fromEntries(
+    Object.entries(scorecard).filter(([name]) => judged.has(name) || underperformingSkills.includes(name)),
+  );
+  type LearningRow = { created_at?: string; value?: { skill?: string; outcome?: string; lesson?: string } | null };
+  const recentLearnings = ((learnings || []) as LearningRow[])
+    .filter((l) => typeof l.value?.skill === 'string' && judged.has(l.value.skill))
+    .slice(0, 5)
+    .map((l) => ({
+      skill: l.value?.skill,
+      outcome: l.value?.outcome,
+      lesson: l.value?.lesson,
+      date: l.created_at?.slice(0, 10),
+    }));
 
   return {
     status: 'pending_evaluation',
@@ -1844,7 +1961,7 @@ export async function handleEvaluateOutcomes(supabase: any, args: {
     escalated_skills: escalatedSkills.length > 0 ? escalatedSkills : undefined,
     activities: enrichedActivities,
     correlation_data: correlationContext,
-    skill_scorecard: scorecard,
+    skill_scorecard: relevantScorecard,
     underperforming_skills: underperformingSkills.length > 0 ? underperformingSkills : undefined,
     recent_learnings: recentLearnings.length ? recentLearnings : undefined,
     eval_window_hours: EVAL_WINDOW_HOURS,

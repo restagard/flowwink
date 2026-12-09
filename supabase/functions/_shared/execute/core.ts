@@ -7,12 +7,15 @@
 // parse the auth header → this → wrap in a Response. The JSON bundles stay in
 // agent-execute/ (scripts/generated-artifacts.ts writes them there).
 import { describeSettings, judgeSettingWrite, redactSetting, SETTINGS_CATALOG } from '../settings/catalog.ts';
-import { shapeBlogList, shapeKnowledgeHits } from '../skills/lean-answers.ts';
+import { shapeBlogList, shapeKnowledgeHits, auditPostList, shapeAdminBlogList } from '../skills/lean-answers.ts';
+import { KNOWLEDGE_SOURCE_MODULE, narrowKnowledgeSources } from '../skills/knowledge-reach.ts';
 import { createClient, SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import type { ExecuteAuth, ExecuteOutcome, ExecuteRequest } from './types.ts';
 import { blocksShapeError, normalizeBlockData, normalizeBlocks, validateBlockData } from '../normalize-blocks.ts';
 import { planImport, readImageHeader, isGlb } from '../media/import-plan.ts';
 import { normalizeSkillArgs } from '../skill-aliases.ts';
+import { applyRpcParamAliases } from './rpc-param-aliases.ts';
+import { chatDialsFrom, chatReach, type ArticleFacts } from '../kb/chat-reach.ts';
 import { buildUnknownParameterBounce } from '../skills/parameter-contract.ts';
 import { isTransportKey } from '../skills/parameter-contract.ts';
 import { callWakesModule, moduleWakeAuditRow, moduleWakeNote } from '../modules/module-wake.ts';
@@ -61,6 +64,9 @@ import { hslTripletToHex } from '../email-shell.ts';
 import { screeningQuestionsOf } from '../recruitment/application-intake.ts';
 import { planFormDelivery } from '../forms/delivery-plan.ts';
 import { invoiceAmountsFromOrder, orderIsPaid } from '../invoice-from-order.ts';
+import { leanBoardPosts, leanInstances, LEAN_BOARD_NOTE } from '../feedback/lean-board.ts';
+import { shapeLintReports } from '../skills/lint-shape.ts';
+import { executeCronHealthReport } from '../handlers/cron-health-report.ts';
 import { isModuleEnabled, loadEnabledModules } from '../modules.ts';
 import {
   type AuditContext,
@@ -327,6 +333,7 @@ const INTERNAL_HANDLERS: Record<string, InternalHandler> = {
   'internal:build_site_step': ({ supabase, args }) => executeCopilotAction(supabase, args),
   // Multi-skill: get_company_profile / update_company_profile
   'internal:company_profile': ({ supabase, args, skill }) => executeCompanyProfile(supabase, args, skill.name),
+  'internal:cron_health_report': ({ supabase, args }) => executeCronHealthReport(supabase, args),
   'internal:get_customer_360': ({ supabase, args }) => executeCustomer360(supabase, args),
   // Multi-skill router: dispatches on the skill name (the edge function
   // used the _skill field the edge: dispatch injected for the same purpose).
@@ -400,7 +407,7 @@ async function executeCommentOnTask(
   // meant instead of `no task <id>`, and an invalid uuid never
   // reaches Postgres. task_title is accepted only when it names
   // exactly one open task. See _shared/project-task-resolve.ts.
-  const resolved = await resolveProjectTask(supabase, args as any, { allowTitle: true });
+  const resolved = await resolveProjectTask(supabase, args as any, { allowTitle: true, correctNearMiss: true });
   if (!resolved.ok) {
     const { ok: _ok, ...failure } = resolved;
     return { success: false, ...failure };
@@ -461,6 +468,7 @@ async function executeCommentOnTask(
   return {
     success: true, comment_id: row.id, task_id: taskId, task_title: resolved.task.title, kind,
     ...(resolved.matched_by === 'title' ? { matched_by: 'title', resolution_note: 'Resolved by task_title; send task_id next time.' } : {}),
+    ...(resolved.matched_by === 'near_id' ? { matched_by: 'near_id', id_corrected: { from: resolved.corrected_from, to: taskId }, resolution_note: `The id you sent was a character or two off ${taskId}; the comment went there. Use ${taskId} next time.` } : {}),
     last_agent_comment_at: after.last_agent_comment_at,
     open_question: after.open_question,
     note: author.attended
@@ -1455,7 +1463,11 @@ export async function executeSkillRequest(input: ExecuteRequest, auth: ExecuteAu
         result = await executeDbAction(supabase, table, skill.name, args, auditCtx);
 
       } else if (handler.startsWith('webhook:')) {
-        result = await executeWebhook(supabase, args);
+        // Retired 2026-11-24: it posted the arguments, unsigned, to whichever
+        // active webhook came first, whatever the event. A webhook goes out for
+        // an event on the bus (event-dispatcher → send-webhook); no skill
+        // carried this handler on the fleet.
+        result = { status: 'refused', code: 'HANDLER_RETIRED', retryable: false, hint: 'The webhook: handler is retired. Webhooks go out for platform events (Developer → Webhooks); raise the event instead.' };
 
       } else if (handler.startsWith('mcp:')) {
         // A tool of an external MCP server an admin connected (#862): one
@@ -1528,17 +1540,9 @@ export async function executeSkillRequest(input: ExecuteRequest, auth: ExecuteAu
           for (const [k, v] of Object.entries(cleanedArgs)) {
             rpcArgs[k.startsWith('p_') ? k : `p_${k}`] = v;
           }
-          // Backward-compatible aliases for mcp_global_search (query/limit → search_query/result_limit).
-          if (fnName === 'mcp_global_search') {
-            if (rpcArgs.p_search_query === undefined && rpcArgs.p_query !== undefined) {
-              rpcArgs.p_search_query = rpcArgs.p_query;
-            }
-            if (rpcArgs.p_result_limit === undefined && rpcArgs.p_limit !== undefined) {
-              rpcArgs.p_result_limit = rpcArgs.p_limit;
-            }
-            delete rpcArgs.p_query;
-            delete rpcArgs.p_limit;
-          }
+          // The names agents reach for (find_in_content's query/phrase → p_text,
+          // mcp_global_search's query/limit), one table: rpc-param-aliases.ts.
+          rpcArgs = applyRpcParamAliases(fnName, rpcArgs);
         }
 
         const { data: rpcData, error: rpcErr } = await supabase.rpc(fnName, rpcArgs);
@@ -5857,8 +5861,9 @@ async function executeFeedbackAction(
     }
 
     case 'manage_feedback': {
-      const a = args as { action?: string; post_id?: string; board?: string; status?: string; origin_site_url?: string; note?: string; limit?: number };
+      const a = args as { action?: string; post_id?: string; board?: string; status?: string; origin_site_url?: string; note?: string; limit?: number; full?: boolean };
       const action = String(a.action ?? 'list');
+      const fullListing = a.full === true;
       if (action === 'instances') {
         const { data, error } = await supabase.from('feedback_instances')
           .select('instance_id, site_url, site_name, app, skills_sha, migration_head, modules_enabled, module_count, first_seen_at, last_seen_at, ping_count')
@@ -5868,7 +5873,7 @@ async function executeFeedbackAction(
         const weekAgo = Date.now() - 7 * 86400000;
         const versions: Record<string, number> = {};
         for (const r of rows) versions[r.skills_sha ?? 'unknown'] = (versions[r.skills_sha ?? 'unknown'] ?? 0) + 1;
-        return { instances: rows, total: rows.length, active_7d: rows.filter((r) => Date.parse(r.last_seen_at) >= weekAgo).length, versions };
+        return { instances: leanInstances(rows as unknown as Array<Record<string, unknown>>, fullListing), total: rows.length, active_7d: rows.filter((r) => Date.parse(r.last_seen_at) >= weekAgo).length, versions, ...(fullListing ? {} : { note: LEAN_BOARD_NOTE }) };
       }
       if (action === 'list') {
         const lim = Math.min(Math.max(Number(a.limit) || 50, 1), 200);
@@ -5880,7 +5885,7 @@ async function executeFeedbackAction(
         if (a.origin_site_url) q = q.eq('origin_site_url', String(a.origin_site_url));
         const { data, error } = await q;
         if (error) throw new Error(`Feedback list failed: ${error.message}`);
-        return { posts: data ?? [], count: (data ?? []).length };
+        return { posts: leanBoardPosts((data ?? []) as Array<Record<string, unknown>>, fullListing), count: (data ?? []).length, ...(fullListing ? {} : { note: LEAN_BOARD_NOTE }) };
       }
       if (action === 'clusters') {
         // Triage: the same defect from several instances is one problem.
@@ -7543,6 +7548,30 @@ async function executeKbAction(
   const sameLanguage = (a: unknown, b: string) =>
     String(a ?? '').toLowerCase().split('-')[0] === b.split('-')[0];
 
+  // What a write means for the visitor chat, from this instance's own dials
+  // (kb/chat-reach.ts): whether this article reaches it, why not, and how many
+  // articles the chat reads now. Read after the write; a failed read adds
+  // nothing rather than failing a write that happened.
+  const withChatReach = async (answer: Record<string, unknown>, articleId: string): Promise<Record<string, unknown>> => {
+    try {
+      const [settingsRes, articleRes, countRes] = await Promise.all([
+        supabase.from('site_settings').select('key, value').in('key', ['modules', 'chat']),
+        supabase.from('kb_articles').select('is_published, visibility, include_in_chat').eq('id', articleId).maybeSingle(),
+        supabase.from('kb_articles').select('id', { count: 'exact', head: true })
+          .eq('is_published', true).eq('visibility', 'public')
+          .or('include_in_chat.is.null,include_in_chat.eq.true'),
+      ]);
+      if (settingsRes.error || articleRes.error || !articleRes.data) return answer;
+      const byKey = Object.fromEntries(((settingsRes.data ?? []) as Array<{ key: string; value: unknown }>).map((r) => [r.key, r.value]));
+      const dials = chatDialsFrom(byKey.modules, byKey.chat);
+      const reach = chatReach(dials, articleRes.data as ArticleFacts);
+      const readsCount = dials.moduleOn && dials.readsKnowledgeBase && !countRes.error;
+      return { ...answer, site_chat: { ...reach, ...(readsCount ? { articles_it_reads: countRes.count ?? 0 } : {}) } };
+    } catch {
+      return answer;
+    }
+  };
+
   if (action === 'list') {
     const { category, is_published } = args as any;
     const wantedLocale = normLocale((args as any).locale);
@@ -7800,7 +7829,7 @@ async function executeKbAction(
       ...(translationGroupId ? { translation_group_id: translationGroupId } : {}),
     }).select('*').single();
     if (error) throw new Error(`Create KB article failed: ${error.message}`);
-    return {
+    return withChatReach({
       article_id: data.id,
       slug: data.slug,
       title: data.title,
@@ -7814,7 +7843,7 @@ async function executeKbAction(
       ...(data.is_published
         ? {}
         : { note: 'Saved as DRAFT — not indexed, invisible to visitors and chat. Re-run with publish:true or ask an admin to publish.' }),
-    };
+    }, data.id);
   }
 
   // Resolve article_id from slug OR title if missing — common when an agent
@@ -7900,7 +7929,7 @@ async function executeKbAction(
       .update({ ...stripInternalFields(updateData), updated_at: new Date().toISOString() })
       .eq('id', article_id).select('id, title, slug, is_published').single();
     if (error) throw new Error(`Update KB article failed: ${error.message}`);
-    return {
+    return withChatReach({
       article_id: data.id,
       title: data.title,
       slug: data.slug,
@@ -7909,7 +7938,7 @@ async function executeKbAction(
       ...(data.is_published
         ? {}
         : { note: 'Article is still a DRAFT — not indexed, invisible to visitors and chat. Run action=publish or ask an admin to publish.' }),
-    };
+    }, data.id);
   }
 
   if (action === 'publish') {
@@ -7919,7 +7948,7 @@ async function executeKbAction(
       .update({ is_published: true, updated_at: new Date().toISOString() })
       .eq('id', article_id).select('id, title, slug').single();
     if (error) throw new Error(`Publish failed: ${error.message}`);
-    return { article_id: data.id, slug: data.slug, status: 'published' };
+    return withChatReach({ article_id: data.id, slug: data.slug, status: 'published' }, data.id);
   }
 
   if (action === 'unpublish') {
@@ -7929,7 +7958,7 @@ async function executeKbAction(
       .update({ is_published: false, updated_at: new Date().toISOString() })
       .eq('id', article_id).select('id, title').single();
     if (error) throw new Error(`Unpublish failed: ${error.message}`);
-    return { article_id: data.id, status: 'unpublished' };
+    return withChatReach({ article_id: data.id, status: 'unpublished' }, data.id);
   }
 
   return { error: `Unknown KB action: ${action}` };
@@ -9719,7 +9748,7 @@ async function executeBlogAction(
   // cleans up with calls instead of judgement, and the heartbeat sees when the
   // blog thins out.
   if (skillName === 'audit_blog') {
-    const { limit = 200, include_drafts = true } = args as any;
+    const { limit = 200, include_drafts = true, full = false } = args as any;
     const lim = Math.min(Math.max(Number(limit) || 200, 1), 500);
     let q = supabase.from('blog_posts')
       .select('id, title, slug, status, locale, published_at, created_at, content_json, featured_image, featured_image_alt, meta_json')
@@ -9798,7 +9827,10 @@ async function executeBlogAction(
       },
       findings,
       duplicate_clusters: clusters,
-      posts: perPost,
+      // A clean post is counted, not described (2026-11-26): liteit's audit
+      // listed all its posts with their measures, 12 400 characters, to say
+      // there was nothing to fix. `full: true` lists them all.
+      ...auditPostList(perPost, findings, full === true),
       hint: findings.length
         ? 'Each finding names its fix. Order: duplicates to draft (keep the first), then the thin and wrong-language posts rewritten with manage_blog_posts update (content in markdown — a body under the floor is refused there too), then the images. The identity\'s content angles say what to write NEXT; audit_blog says what to fix FIRST.'
         : 'Nothing to fix: every post clears the floor, no re-worded titles, no ruled-out claims.',
@@ -12083,7 +12115,7 @@ function blogPublishedAt(value: unknown): string | null {
 // Every argument manage_blog_posts reads — the tool_definition's properties,
 // one for one (blog-post-update.guardrails.test.ts holds the two together).
 // Anything else is named back as `ignored`, never swallowed into "updated".
-const MANAGE_BLOG_POSTS_ARGS = new Set(['action', 'post_id', 'slug', 'status', 'scheduled_at', 'title', 'excerpt', 'content', 'content_json', 'featured_image', 'featured_image_alt', 'category', 'published_at', 'locale', 'retranslate', 'force', 'limit', 'seo_title', 'meta_description', 'og_image', 'meta_json', 'new_slug']);
+const MANAGE_BLOG_POSTS_ARGS = new Set(['action', 'post_id', 'slug', 'status', 'scheduled_at', 'title', 'excerpt', 'content', 'content_json', 'featured_image', 'featured_image_alt', 'category', 'published_at', 'locale', 'retranslate', 'force', 'limit', 'seo_title', 'meta_description', 'og_image', 'meta_json', 'new_slug', 'full']);
 
 async function executeBlogPostsManagement(
   supabase: SupabaseClient,
@@ -12096,16 +12128,26 @@ async function executeBlogPostsManagement(
     const { id, ...rest } = args;
     args = { ...rest, post_id: id };
   }
+  // `p_limit` is what an agent used to the rpc skills sends: liteit's Hermes
+  // asked for 6 and was answered 20 (2026-11-26). It is the limit.
+  if (args.p_limit !== undefined && args.limit === undefined) {
+    const { p_limit, ...rest } = args;
+    args = { ...rest, limit: p_limit };
+  }
   const { action = 'list', post_id, slug, new_slug, status, title, excerpt, content, content_json, featured_image, featured_image_alt, category, published_at, locale, retranslate, seo_title, meta_description, og_image, meta_json, limit = 20 } = args as any;
 
   if (action === 'list') {
+    // Capped at 100, and a long list is ids, slugs, titles, status and dates —
+    // the excerpt and image are what `get` answers (shapeAdminBlogList; liteit,
+    // 2026-11-27: 19 000 characters for 25 posts).
+    const lim = Math.min(Math.max(Number(limit) || 20, 1), 100);
     let query = supabase.from('blog_posts')
       .select('id, title, slug, status, excerpt, featured_image, created_at, updated_at, published_at')
-      .order('updated_at', { ascending: false }).limit(limit);
+      .order('updated_at', { ascending: false }).limit(lim);
     if (status) query = query.eq('status', status);
     const { data, error } = await query;
     if (error) throw new Error(`List posts failed: ${error.message}`);
-    return { posts: data || [] };
+    return shapeAdminBlogList((data || []) as Array<Record<string, unknown>>, { full: args.full === true });
   }
 
   if (action === 'get') {
@@ -18635,34 +18677,6 @@ async function executeAnalyticsAction(
 }
 
 
-async function executeWebhook(
-  supabase: SupabaseClient,
-  args: Record<string, unknown>,
-): Promise<unknown> {
-  // Get active webhooks, find one matching the event
-  const { data: webhooks } = await supabase.from('webhooks')
-    .select('*').eq('is_active', true).limit(10);
-
-  if (!webhooks?.length) return { error: 'No active webhooks configured' };
-
-  // Fire to first webhook (can be refined to match by event type)
-  const webhook = webhooks[0];
-  const response = await fetch(webhook.url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(webhook.headers || {}),
-    },
-    body: JSON.stringify(args),
-  });
-
-  return {
-    webhook_id: webhook.id,
-    status: response.status,
-    success: response.ok,
-  };
-}
-
 // =============================================================================
 // OpenResponses — direct LLM calls to OpenClaw via POST /v1/responses
 // Uses same peer credentials (url + outbound_token) from a2a_peers.
@@ -19304,12 +19318,39 @@ async function executeSearchKnowledge(
     }
   }
 
+  // A person's agent searches what the person may open (knowledge-reach.ts):
+  // the service client sees every source, so the module question is asked here.
+  const callerUserId = typeof args._caller_user_id === 'string' && args._caller_user_id ? args._caller_user_id : null;
+  let leftOut: string[] = [];
+  if (callerUserId) {
+    const candidates = sources ?? SEARCHABLE_KNOWLEDGE_SOURCES;
+    const verdict = new Map<string, boolean>();
+    for (const mod of new Set(candidates.map((s) => KNOWLEDGE_SOURCE_MODULE[s]).filter(Boolean))) {
+      const { data, error } = await supabase.rpc('can_access_module', { _user_id: callerUserId, _module_id: mod });
+      if (error) console.error('search_knowledge: can_access_module failed — source left out', mod, error.message);
+      verdict.set(mod, !error && data === true);
+    }
+    const narrowed = narrowKnowledgeSources(candidates, (mod) => verdict.get(mod) === true);
+    leftOut = narrowed.left_out;
+    if (!narrowed.sources.length) {
+      return {
+        success: true,
+        count: 0,
+        results: [],
+        left_out: leftOut,
+        note: 'The person this agent acts for has access to none of these knowledge sources. An admin grants them under Users → Role Permissions.',
+      };
+    }
+    sources = narrowed.sources;
+  }
+
   const queryEmbedding = await embedQuery(supabase, query); // null → text-only (Law 4)
   const chunks = await retrieve(supabase, { query, k, tokenBudget: 6000, sources, queryEmbedding });
 
   return {
     success: true,
     count: chunks.length,
+    ...(leftOut.length ? { left_out: leftOut } : {}),
     ranking: queryEmbedding ? 'hybrid (semantic + keyword)' : 'keyword-only (no embedding provider)',
     // The best hits whole, the rest as previews — the ranking says which matter.
     ...shapeKnowledgeHits(chunks.map((c) => ({
@@ -19934,7 +19975,10 @@ async function executeLintSkill(
   supabase: SupabaseClient,
   args: Record<string, unknown>,
 ): Promise<unknown> {
-  const targetName = typeof args.skill_name === 'string' ? args.skill_name.trim() : '';
+  // "all" / "*" is how an agent asks for every skill (nordbrygg, 2026-12-03:
+  // skill_name "all", twice, answered "not found"). It is the same as none.
+  const rawTarget = typeof args.skill_name === 'string' ? args.skill_name.trim() : '';
+  const targetName = /^(all|\*|every|any)$/i.test(rawTarget) ? '' : rawTarget;
   const includePassing = args.include_passing === true;
 
   // 1. Load skill(s).
@@ -20010,7 +20054,13 @@ async function executeLintSkill(
       errors === 0
         ? `✓ ${reports.length} skill(s) clean of blocking issues (${warnings} warning(s)).`
         : `✗ ${errors} blocking issue(s) across ${reports.length} skill(s) — fix before release.`,
-    reports: filtered,
+    // One skill, include_passing or full: every report. Otherwise the errors
+    // whole and the rest counted by rule (shapeLintReports, 2026-11-29).
+    ...shapeLintReports(filtered, {
+      full: Boolean(targetName) || includePassing || args.full === true,
+      single: Boolean(targetName),
+      summaryOnly: args.summary_only === true,
+    }),
   };
 }
 

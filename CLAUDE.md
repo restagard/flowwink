@@ -307,6 +307,7 @@ The `/rest/execute` endpoint mirrors the MCP tool surface but over plain HTTP PO
 - `question` (optional, auto-derived from title if omitted: `"What is {title}?"`)
 - `answer` / `content` / `body` (required, all accepted as aliases) — full article body
 - `category` — string name or slug; auto-creates category if none exist
+- Every write (create / update / publish / unpublish) answers `site_chat` — `reaches_site_chat`, `why_not`, `articles_it_reads` — judged by the chat's own dials (`_shared/kb/chat-reach.ts`: the Chat module, `chat.includeKbArticles`, published, public, `include_in_chat`). A write that changes what visitors are answered from says so in its answer, not only in the manual.
 
 **`manage_wiki_page` update** — requires `slug` to identify the page. If `slug` is omitted but `title` matches an existing page (case-insensitive), the slug is auto-resolved. Safe pattern: `search_wiki` first to get the slug, then `update`.
 
@@ -326,7 +327,9 @@ phrase, case-insensitive, across `page | blog_post | kb_article | wiki_page |
 translation`, counted in the database before the limit cuts, each match with
 `occurrences`, `fields`, `snippets` and `edit_with`. It is the literal twin of
 `search_knowledge` (ranked, by meaning): a rename needs every occurrence, a
-question needs the best few. `json_strings(jsonb)` is the walk it reads rich
+question needs the best few. `query` and `phrase` are read as `p_text` (an `rpc:` skill's
+aliases are one table, `_shared/execute/rpc-param-aliases.ts`).
+`json_strings(jsonb)` is the walk it reads rich
 text with — a Tiptap sentence with a bold word in it is one string. A new
 content table joins the function's `leaves` and the seed's enum in the same PR
 (a guard compares them). `search_wiki` says `match: all_terms | some_terms`;
@@ -335,6 +338,12 @@ A colleague's agent reaches it through `blog` (`SKILL_OWNER_MODULE_OVERRIDES`):
 a platform seed with no owner module is admin-only for an agent whose owner
 is not an admin, and the agent it was built for (owner: sales + marketing)
 never saw it. A new platform read meant for staff agents gets its module there.
+`search_knowledge` followed (2026-11-26): gated on `wiki` (every staff role),
+and its handler judges each SOURCE by its own module for the caller
+(`_shared/skills/knowledge-reach.ts`, `can_access_module`) — it runs on the
+service client, so an owner module alone would have opened every document and
+handbook chapter. What is not searched is named in `left_out`. An override for a
+read that spans modules narrows by source the same way.
 
 **`manage_company`** — B2B master data lives on `companies`: `org_number`, `vat_number`, `parent_company_id` (subsidiary hierarchy; self-parent rejected), `employee_count`, `annual_revenue_cents`, `credit_limit_cents`, `account_owner`, `tags` (text[]). Use `find_duplicate_companies` before creating a company that might already exist (identical domain scores 1.0).
 
@@ -1057,6 +1066,10 @@ for an event in `_shared/events/platform-raised.ts`, leaves it to the bus —
 and never runs automations itself. A function never posts to `webhooks` on its
 own (`one-event-bus`); a new `emit_platform_event` name joins that list in the
 same PR.
+**The row raises it (2026-11-24):** publish, deal, record-created, subscriber
+and form events are triggers (`20261124130000`), not the admin's save; an
+offered webhook event is raised by the platform or sits on the shrinking
+`ADMIN_ONLY` list (`a-webhook-event-goes-out-whoever-did-it`).
 
 **`manage_kb_article` get** — accepts `article_id`, `slug` or `title` (NOT `id`). Title resolves case-insensitively (exact, then unique prefix); ambiguous titles error with guidance. Safe pattern for certainty: `list`/search first, then `get` by slug.
 
@@ -1323,6 +1336,13 @@ managed-ledger lessons still apply to every fork's Supabase integration:
   database function judges, a webhook its signature. `every-door-asks` finds
   a function with none of these and fails unless `OPEN_BY_DESIGN` names it
   with why. A function never takes the account it acts for from the body.
+- **A skill the agent writes reaches no further than the platform
+  (2026-11-24).** `skill_create` / `skill_update` take a prompt (`ai-task:`)
+  or the exact handler of an existing platform skill
+  (`_shared/skills/agent-made-skills.ts`); only a prompt may be `external` /
+  `both`; a platform skill's handler is never rewritten from a conversation.
+  A new reach into the data is a platform change in a PR, never a skill an
+  agent writes. The `webhook:` handler is retired.
 - **A customer is not staff (2026-11-24).** Customers have accounts since
   #1087, so `authenticated` includes them: a policy for staff asks
   `is_staff(auth.uid())`, never `auth.uid() IS NOT NULL` or `true`. An
@@ -1331,6 +1351,9 @@ managed-ledger lessons still apply to every fork's Supabase integration:
   rule, refuses a browser's decision and refuses anyone but an admin approving
   his own request. A secret column (a meeting password) is left out of the
   column grant, not filtered in the page.
+  A definer function that reads the service key (vault) and asks nobody who
+  is calling carries no EXECUTE for a session — `qa:open-access` fails the
+  night on one (2026-11-25, `dispatch_automation_event`).
 - **An address is not a credential (2026-11-23).** A link about an e-mail
   address — unsubscribe, "manage my data" — carries `addressToken(email)`
   (`_shared/email/address-token.ts`, HMAC with the service key, derived and
